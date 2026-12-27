@@ -850,9 +850,9 @@ def import_artist_for(mbid: str) -> int:
     has never imported, so a request for an unmonitored artist does not have to
     bounce back to the user asking them to add it first.
 
-    The artist is added with monitor "none": the caller monitors the one album
-    that was actually requested. Adding with the usual "all" would queue the
-    entire discography off a single click.
+    The artist is added with the requested album as the only one to monitor.
+    Adding with the usual "all" would queue the entire discography off a
+    single click.
     """
     artist = catalogue_album(mbid).get("artist") or {}
     # Also read by the panel's requestFailureText.
@@ -888,8 +888,21 @@ def import_artist_for(mbid: str) -> int:
             f"live sets, and nothing here can add one it will not carry")
 
     payload = dict(artist)
-    payload.update(monitored=True, **importlist_defaults())
-    payload["addOptions"] = {"monitor": "none", "searchForMissingAlbums": False}
+    # monitorNewItems "none": a request is for one album, so a release group
+    # Lidarr lists later (a back-catalogue addition, a wider profile) must not
+    # be wanted on its own. The lookup fills in "all", and the artist now stays
+    # monitored, so leaving that would queue whatever a refresh turns up.
+    payload.update(monitored=True, **importlist_defaults(), monitorNewItems="none")
+    # Lidarr applies these options once its first refresh and disk scan are
+    # done, seconds to minutes after this call and after the caller has
+    # monitored the album. Whatever they say wins, so they have to name the
+    # requested album: a non-empty albumsToMonitor monitors exactly that one
+    # and unmonitors the rest, whatever the monitor rule. The rule still
+    # matters for the artist: "none" makes Lidarr store it unmonitored, which
+    # keeps every album of the artist off the missing list. "unknown" changes
+    # nothing on its own.
+    payload["addOptions"] = {"monitor": "unknown", "albumsToMonitor": [mbid],
+                             "searchForMissingAlbums": False}
     _post_json(f"{LIDARR_URL}/api/v1/artist", payload, {"X-Api-Key": LIDARR_API_KEY})
     log.info("imported artist %r for album %s", artist.get("artistName"), mbid)
 
@@ -947,9 +960,9 @@ def request_album(album_id: int) -> dict:
     album = lidarr_get(f"/api/v1/album/{album_id}")
 
     # An album will not stay monitored while its artist is not: Lidarr accepts
-    # the write and drops the flag. An artist imported on demand arrives
-    # unmonitored — that is what keeps its whole discography out of the queue —
-    # so the artist has to be lifted before the one requested album can be.
+    # the write and drops the flag. An artist somebody unmonitored by hand stays
+    # that way until a request lifts it, so the artist has to be lifted before
+    # the one requested album can be.
     # Both "could not keep ... monitored" strings are read by the panel's
     # requestFailureText, which shows them as "Lidarr is busy".
     artist_id = album.get("artistId") or (album.get("artist") or {}).get("id")

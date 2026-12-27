@@ -147,14 +147,30 @@ translation step.
 An album whose artist Lidarr has never imported is still requestable: Lidarr
 resolves a release-group id to its artist even for artists it does not hold, so
 the bridge imports that artist and carries on rather than sending the caller
-away to add it first. The artist is added with `monitor: none`, and only the one
-album that was actually asked for is then monitored — added the usual way, a
-single click would queue the entire discography.
+away to add it first. Only the one album that was actually asked for is
+monitored — added the usual way, a single click would queue the entire
+discography.
 
-That last step has an order to it. Lidarr accepts a write monitoring an album
-whose artist is unmonitored, and then silently drops the flag, so the artist has
-to be monitored first. Profiles and root folder for the new artist are read from
-the import list, so a requested artist lands exactly where a starred one would.
+That last step has an order to it, and Lidarr has the last word. The add options
+are not applied when the artist is added but once its first refresh and disk
+scan are done — on this library anywhere from a second to almost two minutes
+later, long after the bridge has monitored the album, read the flag back and
+answered. Added with `monitor: none`, that step unmonitored every album of the
+artist, the requested one included, and Lidarr also stores an artist added with
+`none` as unmonitored, which keeps all its albums off the missing list.
+Ninety-five requests were lost that way before anyone noticed. So the artist is
+added monitored, with `albumsToMonitor` naming the requested release group: when
+the step runs it monitors exactly that album and unmonitors the rest, whatever
+the rule. The rule is `monitor: unknown`, which does nothing on its own and,
+unlike `none`, leaves the artist monitored. The artist also gets
+`monitorNewItems: none`, so a release group Lidarr lists later is not wanted
+just because the artist is monitored now.
+
+The bridge still monitors the artist and then the album itself, for an artist
+Lidarr already holds: Lidarr accepts a write monitoring an album whose artist is
+unmonitored, and then silently drops the flag. Profiles and root folder for the
+new artist are read from the import list, so a requested artist lands exactly
+where a starred one would.
 
 ## The panel inside Navidrome
 
