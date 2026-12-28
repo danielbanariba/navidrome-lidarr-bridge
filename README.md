@@ -166,6 +166,16 @@ unlike `none`, leaves the artist monitored. The artist also gets
 `monitorNewItems: none`, so a release group Lidarr lists later is not wanted
 just because the artist is monitored now.
 
+That list can only name the album whose request added the artist, and the panel
+is used one click after another: sixteen albums of one new band in eighteen
+seconds. Every album requested after the first, while Lidarr is still adding
+the artist, is monitored, searched and answered for, and then unmonitored by the
+same step. So a request whose artist still shows `addOptions` leaves a thread
+watching them; once they are gone, the step is done, and the thread monitors the
+album and the artist again and searches the album once more. It gives up after
+`REASSERT_SECONDS` (600 by default) and logs that the album may need monitoring
+by hand.
+
 The bridge still monitors the artist and then the album itself, for an artist
 Lidarr already holds: Lidarr accepts a write monitoring an album whose artist is
 unmonitored, and then silently drops the flag. Profiles and root folder for the

@@ -47,6 +47,9 @@ LIDARR_API_KEY = os.environ.get("LIDARR_API_KEY", "")
 LIDARR_IMPORTLIST_ID = os.environ.get("LIDARR_IMPORTLIST_ID", "").strip()
 # How long to wait for Lidarr to list an album after its artist is imported.
 IMPORT_WAIT_SECONDS = int(os.environ.get("IMPORT_WAIT_SECONDS", "45"))
+# How long a request keeps watching an artist Lidarr is still adding. On this
+# library its post-add step has come up to 105 s after the add.
+REASSERT_SECONDS = int(os.environ.get("REASSERT_SECONDS", "600"))
 # MusicBrainz asks for no more than one request a second, and identifies
 # callers by User-Agent. Only used to break a tie between same-named artists.
 MB_MIN_INTERVAL = float(os.environ.get("MB_MIN_INTERVAL", "1.1"))
@@ -955,6 +958,50 @@ def ensure_monitored(kind: str, item_id: int, tries: int = 6) -> bool:
     return bool(lidarr_get(path).get("monitored"))
 
 
+def reassert_after_add(artist_id: int, album_id: int) -> None:
+    """Monitor a requested album again once Lidarr has finished adding its artist.
+
+    Lidarr applies an added artist's options in a post-add step, seconds to
+    minutes after the add, and that step monitors the albums its
+    albumsToMonitor names and unmonitors every other one. That list can only
+    name the album that caused the add. An album of the same artist requested
+    in the meantime, one click after another on the panel, is monitored,
+    searched and answered for, and then unmonitored by that step. So the
+    request waits, off the request thread, until the artist's addOptions are
+    gone, which is when the step is done, and monitors the album and the
+    artist again.
+    """
+    deadline = time.monotonic() + REASSERT_SECONDS
+    while True:
+        try:
+            if lidarr_get(f"/api/v1/artist/{artist_id}").get("addOptions") is None:
+                break
+        except FETCH_ERRORS as exc:
+            log.warning("could not check whether artist %s is still being added: %s",
+                        artist_id, exc)
+        if time.monotonic() >= deadline:
+            log.warning("artist %s still being added after %d s; album %s may have to be "
+                        "monitored by hand", artist_id, REASSERT_SECONDS, album_id)
+            return
+        time.sleep(3)
+    try:
+        if lidarr_get(f"/api/v1/album/{album_id}").get("monitored"):
+            return
+        if not (ensure_monitored("artist", artist_id) and ensure_monitored("album", album_id)):
+            log.warning("could not monitor album %s again after its artist was added", album_id)
+            return
+        # The search sent with the request ran while the album was monitored,
+        # but whatever it did not grab then is worth one more look.
+        _post_json(f"{LIDARR_URL}/api/v1/command",
+                   {"name": "AlbumSearch", "albumIds": [album_id]},
+                   {"X-Api-Key": LIDARR_API_KEY})
+        log.info("album %s monitored again after Lidarr finished adding artist %s",
+                 album_id, artist_id)
+    except FETCH_ERRORS as exc:
+        log.warning("could not monitor album %s again after its artist was added: %s",
+                    album_id, exc)
+
+
 def request_album(album_id: int) -> dict:
     """Ask Lidarr to monitor an album and go look for it now."""
     album = lidarr_get(f"/api/v1/album/{album_id}")
@@ -977,6 +1024,9 @@ def request_album(album_id: int) -> dict:
                {"name": "AlbumSearch", "albumIds": [album_id]},
                {"X-Api-Key": LIDARR_API_KEY})
     remember_request(album_id, album.get("foreignAlbumId"), album.get("title"))
+    if artist_id and lidarr_get(f"/api/v1/artist/{artist_id}").get("addOptions") is not None:
+        threading.Thread(target=reassert_after_add, args=(artist_id, album_id),
+                         name=f"reassert-{album_id}", daemon=True).start()
     return {"requested": album.get("title"), "albumId": album_id}
 
 

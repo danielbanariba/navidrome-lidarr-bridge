@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -96,6 +97,8 @@ class FakeLidarr:
         # RefreshEntityServiceBase saves the artist it loaded when the refresh
         # began, so the flag the add stored comes back.
         self.artist["monitored"] = self.refresh_saw_artist_monitored
+        # ArtistScannedHandler.RemoveAddOptions: the API stops showing them.
+        self.artist["addOptions"] = None
         if wanted:
             for album in self.albums:
                 album["monitored"] = album["foreignAlbumId"] in wanted
@@ -114,8 +117,20 @@ def lidarr(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "LIDARR_API_KEY", "test")
     monkeypatch.setattr(bridge, "LIDARR_IMPORTLIST_ID", "1")
     monkeypatch.setattr(bridge, "REQUESTED_PATH", str(tmp_path / "requested.json"))
-    monkeypatch.setattr(bridge.time, "sleep", lambda seconds: None)
-    return fake
+    real_sleep = time.sleep
+    monkeypatch.setattr(bridge.time, "sleep", lambda seconds: real_sleep(0.001))
+    monkeypatch.setattr(bridge, "REASSERT_SECONDS", 5)
+    yield fake
+    # A request leaves a thread watching the add; it must not outlive this
+    # fake and start reading the next test's.
+    settle()
+
+
+def settle():
+    """Wait for the work a request leaves running after it has answered."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("reassert-"):
+            thread.join(timeout=10)
 
 
 def request(mbid):
@@ -162,3 +177,16 @@ def test_albums_lidarr_lists_later_are_not_monitored_for_a_requested_artist(lida
     lidarr.list_album("0b9a3e1c-0000-4000-8000-000000000003", "Here Comes the Fuzz")
 
     assert [a["foreignAlbumId"] for a in lidarr.albums if a["monitored"]] == [REQUESTED]
+
+
+def test_a_second_album_asked_for_before_lidarr_finishes_adding_the_artist_stays_monitored(lidarr):
+    # One click after another on the same new artist: the panel's usual burst.
+    first, _ = request(REQUESTED)
+    second, _ = request(OTHERS[0])
+    assert (first, second) == (200, 200)
+
+    lidarr.post_add()
+    settle()
+
+    assert {a["foreignAlbumId"] for a in lidarr.albums if a["monitored"]} == {REQUESTED, OTHERS[0]}
+    assert lidarr.artist["monitored"] is True
