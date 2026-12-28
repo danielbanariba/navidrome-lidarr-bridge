@@ -972,16 +972,27 @@ def reassert_after_add(artist_id: int, album_id: int) -> None:
     artist again.
     """
     deadline = time.monotonic() + REASSERT_SECONDS
+    last_error: Exception | None = None
     while True:
         try:
             if lidarr_get(f"/api/v1/artist/{artist_id}").get("addOptions") is None:
                 break
         except FETCH_ERRORS as exc:
-            log.warning("could not check whether artist %s is still being added: %s",
-                        artist_id, exc)
+            # Once, not every three seconds for the whole window.
+            if last_error is None:
+                log.warning("could not check whether artist %s is still being added: %s",
+                            artist_id, exc)
+            last_error = exc
+        else:
+            last_error = None
         if time.monotonic() >= deadline:
-            log.warning("artist %s still being added after %d s; album %s may have to be "
-                        "monitored by hand", artist_id, REASSERT_SECONDS, album_id)
+            if last_error is not None:
+                log.warning("could not tell whether Lidarr finished adding artist %s within "
+                            "%d s (%s); album %s may have to be monitored by hand",
+                            artist_id, REASSERT_SECONDS, last_error, album_id)
+            else:
+                log.warning("artist %s still being added after %d s; album %s may have to be "
+                            "monitored by hand", artist_id, REASSERT_SECONDS, album_id)
             return
         time.sleep(3)
     try:
@@ -1013,6 +1024,15 @@ def request_album(album_id: int) -> dict:
     # Both "could not keep ... monitored" strings are read by the panel's
     # requestFailureText, which shows them as "Lidarr is busy".
     artist_id = album.get("artistId") or (album.get("artist") or {}).get("id")
+    # Whether Lidarr is still adding the artist has to be read before anything
+    # is written. Its post-add step sets the albums before it clears
+    # addOptions, so a read taken first that sees them pending means the step
+    # has yet to run, or is running, and may still undo the writes below. Read
+    # afterwards, the step could land in between unseen. Read first, a failure
+    # also fails the request before it has done anything, instead of after the
+    # album is monitored and searched.
+    adding = bool(artist_id) and \
+        lidarr_get(f"/api/v1/artist/{artist_id}").get("addOptions") is not None
     if artist_id and not ensure_monitored("artist", artist_id):
         raise BridgeError(f"could not keep artist {artist_id} monitored")
 
@@ -1024,7 +1044,11 @@ def request_album(album_id: int) -> dict:
                {"name": "AlbumSearch", "albumIds": [album_id]},
                {"X-Api-Key": LIDARR_API_KEY})
     remember_request(album_id, album.get("foreignAlbumId"), album.get("title"))
-    if artist_id and lidarr_get(f"/api/v1/artist/{artist_id}").get("addOptions") is not None:
+    if adding:
+        # Logged so a restart inside the window, which ends the thread, leaves
+        # a trace of what may need monitoring by hand.
+        log.info("artist %s is still being added; watching album %s until it is",
+                 artist_id, album_id)
         threading.Thread(target=reassert_after_add, args=(artist_id, album_id),
                          name=f"reassert-{album_id}", daemon=True).start()
     return {"requested": album.get("title"), "albumId": album_id}

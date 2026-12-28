@@ -36,6 +36,10 @@ class FakeLidarr:
         self.artist = None
         self.add_options = None
         self.albums = []
+        self.searches = []
+        # Album ids whose search request is where Lidarr's post-add step lands.
+        self.post_add_on_search = set()
+        self.artist_reads_fail_after_search = False
 
     def get(self, url, headers=None):
         parsed = urllib.parse.urlparse(url)
@@ -54,6 +58,8 @@ class FakeLidarr:
             return [dict(a) for a in self.albums if a["foreignAlbumId"] == query["foreignAlbumId"][0]]
         kind, _, item_id = path.removeprefix("/api/v1/").partition("/")
         if kind == "artist":
+            if self.artist_reads_fail_after_search and self.searches:
+                raise OSError("Lidarr timed out")
             return dict(self.artist)
         if kind == "album":
             return dict(next(a for a in self.albums if a["id"] == int(item_id)))
@@ -63,6 +69,7 @@ class FakeLidarr:
         path = urllib.parse.urlparse(url).path
         if method == "POST" and path == "/api/v1/artist":
             self.add_options = body.get("addOptions") or {}
+            self.searches = []
             # AddArtistService: an artist added with monitor "none" is stored
             # unmonitored, whatever the request said.
             monitored = body.get("monitored", False) and self.add_options.get("monitor") != "none"
@@ -81,8 +88,21 @@ class FakeLidarr:
                 next(a for a in self.albums if a["id"] == int(item_id))["monitored"] = body["monitored"]
             return body
         if method == "POST" and path == "/api/v1/command":
+            if body.get("name") == "AlbumSearch":
+                self.searches.extend(body["albumIds"])
+                if self.post_add_on_search & set(body["albumIds"]):
+                    # The step runs once per add.
+                    self.post_add_on_search = set()
+                    self.post_add()
             return {"id": 1}
         raise AssertionError(f"unexpected {method} {url}")
+
+    def hold_artist(self):
+        """An artist Lidarr added long ago: listed, and no add pending."""
+        self.send("http://lidarr/api/v1/artist", {
+            "foreignArtistId": "c3c82bdc-d9e7-4836-9746-c24ead47ca19", "artistName": "Mark Ronson",
+            "monitored": True, "monitorNewItems": "none", "addOptions": None}, "POST")
+        self.artist["addOptions"] = None
 
     def list_album(self, mbid, title):
         """A refresh finding a release group: RefreshAlbumService monitors it
@@ -97,8 +117,6 @@ class FakeLidarr:
         # RefreshEntityServiceBase saves the artist it loaded when the refresh
         # began, so the flag the add stored comes back.
         self.artist["monitored"] = self.refresh_saw_artist_monitored
-        # ArtistScannedHandler.RemoveAddOptions: the API stops showing them.
-        self.artist["addOptions"] = None
         if wanted:
             for album in self.albums:
                 album["monitored"] = album["foreignAlbumId"] in wanted
@@ -107,6 +125,9 @@ class FakeLidarr:
                 album["monitored"] = False
         elif options.get("monitor") != "all":
             raise AssertionError(f"monitor {options.get('monitor')!r} is not modelled here")
+        # ArtistScannedHandler.RemoveAddOptions comes last: once the API stops
+        # showing them, the albums have already been set.
+        self.artist["addOptions"] = None
 
 
 @pytest.fixture
@@ -190,3 +211,30 @@ def test_a_second_album_asked_for_before_lidarr_finishes_adding_the_artist_stays
 
     assert {a["foreignAlbumId"] for a in lidarr.albums if a["monitored"]} == {REQUESTED, OTHERS[0]}
     assert lidarr.artist["monitored"] is True
+
+
+def test_an_album_whose_artist_add_finishes_while_it_is_being_requested_stays_monitored(lidarr):
+    request(REQUESTED)
+    album = next(a for a in lidarr.albums if a["foreignAlbumId"] == OTHERS[0])
+    # The post-add step lands inside the second request, after its album was
+    # monitored and read back.
+    lidarr.post_add_on_search = {album["id"]}
+
+    status, _ = request(OTHERS[0])
+    settle()
+
+    assert status == 200
+    assert album["monitored"] is True
+
+
+def test_a_request_for_an_artist_lidarr_already_holds_answers_success_once_its_work_is_done(lidarr):
+    lidarr.hold_artist()
+    album = next(a for a in lidarr.albums if a["foreignAlbumId"] == REQUESTED)
+    # Lidarr stops answering just after the search went out.
+    lidarr.artist_reads_fail_after_search = True
+
+    status, answer = request(REQUESTED)
+
+    assert (status, answer["requested"]) == (200, "Uptown Special")
+    assert album["monitored"] is True
+    assert lidarr.searches == [album["id"]]
